@@ -15,7 +15,6 @@ TFG-Proyecto/
 ├── V2/
 │   └── Scripts de procesamiento y análisis
 │   └──  UPCTHealthV2 Archivo de la aplicación móvil. 
-
 │
 └── README.md
 
