@@ -12,11 +12,10 @@ Estructura del repositorio
 
 TFG-Proyecto/
 │
-├── Python/
+├── V2/
 │   └── Scripts de procesamiento y análisis
-│
-├── Android/
-│   └── Código fuente de la aplicación Android
+│   └──  UPCTHealthV2 Archivo de la aplicación móvil. 
+
 │
 └── README.md
 
