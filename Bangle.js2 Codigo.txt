@@ -1,0 +1,363 @@
+// ============================================================
+//  TFG - Sistema wearable monitorización Parkinson
+//  Bangle.js 2 - Envío de datos brutos cada 5s
+//
+//  Datos enviados:
+//  - Acelerómetro 3 ejes (ax, ay, az)
+//  - Giroscopio 3 ejes (gx, gy, gz)
+//  - Magnitud del acelerómetro (mag)
+//  - Pulso (hr) + confianza (conf)
+//  - Pasos del día (steps)
+//  - Timestamp Unix (t)
+//
+//  FRECUENCIA DE MUESTREO: ~22.8 Hz medida empíricamente (con
+//  Bangle.accelWr forzando ODR=25Hz + setPollInterval(40)). El
+//  valor teórico de 25Hz no se alcanza exacto por el overhead
+//  real del bucle JS + envío BLE. FREQ_HZ=22.8 en procesamiento.py
+//  usa este valor medido, no el teórico.
+//
+//  El temblor de Parkinson oscila entre 4-12 Hz.
+//  Por el teorema de Nyquist, a 22.8 Hz el límite de detección
+//  fiable es ~11.4 Hz — cubre bien el temblor en reposo (4-6 Hz)
+//  y casi todo el temblor postural (8-12 Hz), quedando justo en
+//  el límite superior. Limitación a documentar en la memoria.
+//  El servidor calcula:
+//  - Temblor
+//  - Marcha
+//  - Amplitud del braceo
+//  - Detección de caídas
+//  - Calidad del sueño
+// ============================================================
+
+let intervaloPantalla;
+let ultimaBateria = E.getBattery();
+
+// ── RESET DE PASOS A MEDIANOCHE ──────────────────────────────
+// Bug documentado del firmware de Espruino: Bangle.getHealthStatus
+// ("day").steps NO se resetea solo a medianoche, sigue acumulando
+// de un día al siguiente (github.com/espruino/BangleApps/issues/1216).
+//
+// Solución: en vez de reimplementar el conteo de pasos desde cero,
+// se captura el valor "sobrante" del firmware justo en el momento
+// en que se detecta un cambio de día, y se resta a partir de ahí.
+// Cero riesgo de perder pasos por eventos individuales fallidos,
+// cero cambios en cómo se leen los datos — solo una resta.
+let pasosBaseline   = 0;
+let ultimoDiaPasos  = new Date().getDate();
+
+// Acumuladores entre envíos (5 segundos)
+let muestrasAcel  = []; // { ax, ay, az, mag }
+let muestrasGiro  = []; // { gx, gy, gz }
+let ultimoPulso   = 0;
+let confPulso     = 0;
+
+const CONFIG = {
+  INTERVALO_ENVIO: 5000,    // ms
+  ARCHIVO_PENDIENTES: "parkinson_pendientes.json", // Buffer de contingencia
+  MAX_PAQUETES_GUARDADOS: 720  // 720 paquetes x 5s = 1 hora de margen (ajustable)
+};
+
+// ============================================================
+// 1. LIMPIEZA
+// ============================================================
+function detenerTodo() {
+  if (intervaloPantalla) clearInterval(intervaloPantalla);
+  intervaloPantalla = undefined;
+  Bangle.removeAllListeners('accel');
+  Bangle.removeAllListeners('gyro');
+  Bangle.removeAllListeners('HRM');
+  Bangle.setHRMPower(0);
+}
+
+// ============================================================
+// 1b. PASOS DEL DÍA (con corrección del bug de reset a medianoche)
+// ============================================================
+function obtenerPasosHoy() {
+  var diaActual = new Date().getDate();
+  if (diaActual !== ultimoDiaPasos) {
+    // Cambio de día detectado: el firmware NO ha reseteado su
+    // contador interno, así que capturamos su valor actual como
+    // "sobrante de ayer" y lo restamos de aquí en adelante.
+    var brutosAlCambiar = 0;
+    try { brutosAlCambiar = Bangle.getHealthStatus("day").steps; } catch(e) {}
+    pasosBaseline  = brutosAlCambiar;
+    ultimoDiaPasos = diaActual;
+  }
+
+  var brutos = 0;
+  try { brutos = Bangle.getHealthStatus("day").steps; } catch(e) {}
+  var hoy = brutos - pasosBaseline;
+  return hoy > 0 ? hoy : 0;
+}
+
+// ============================================================
+// 2. MOTOR DE RECOGIDA EN TIEMPO REAL
+// ============================================================
+function iniciarRecogida() {
+
+  // ── Forzar 25 Hz reales en el acelerómetro ──────────────────
+  // Por defecto el firmware configura el acelerómetro a 12.5 Hz
+  // (registro ODCNTL = 0b00000000). El temblor postural de
+  // Parkinson llega hasta 12 Hz, así que por Nyquist hacen falta
+  // ≥24 Hz de muestreo real — 12.5 Hz se queda corto.
+  //
+  // CONFIRMADO: el acelerómetro genera datos correctamente sin
+  // este bloque (ver diagnóstico previo), así que si tras
+  // reactivarlo deja de recoger datos otra vez, el problema SÍ
+  // está en este registro concreto para este hardware.
+  try {
+    Bangle.accelWr(0x1b, 0b00000001); // ODCNTL: 25 Hz output data rate
+    Bangle.setPollInterval(40);       // sondear cada 40ms (25 Hz)
+  } catch (e) {
+    // Si accelWr no está disponible en esta versión de firmware,
+    // se queda a 12.5Hz — en ese caso hay que bajar FREQ_HZ a 12.5
+    // en procesamiento.py para que las ventanas temporales sigan
+    // siendo correctas.
+  }
+
+  // Pulso continuo
+  Bangle.setHRMPower(1);
+  Bangle.on('HRM', function(hrm) {
+    if (hrm.confidence > 50) {
+      ultimoPulso = hrm.bpm;
+      confPulso   = hrm.confidence;
+    }
+  });
+
+  // Acelerómetro: guarda los 3 ejes + magnitud
+  Bangle.on('accel', function(xyz) {
+    let mag = xyz.mag || Math.sqrt(xyz.x*xyz.x + xyz.y*xyz.y + xyz.z*xyz.z);
+    muestrasAcel.push({
+      ax: Math.round(xyz.x * 1000) / 1000,
+      ay: Math.round(xyz.y * 1000) / 1000,
+      az: Math.round(xyz.z * 1000) / 1000,
+      m:  Math.round(mag  * 1000) / 1000
+    });
+  });
+
+  // Giroscopio: guarda los 3 ejes
+  // En Bangle.js 2 el giroscopio se lee junto con el acelerómetro
+  // xyz.gyro contiene {x, y, z} si está disponible
+  Bangle.on('accel', function(xyz) {
+    if (xyz.gyro) {
+      muestrasGiro.push({
+        gx: Math.round(xyz.gyro.x * 1000) / 1000,
+        gy: Math.round(xyz.gyro.y * 1000) / 1000,
+        gz: Math.round(xyz.gyro.z * 1000) / 1000
+      });
+    }
+  });
+
+  // Cada 5 segundos: empaqueta y envía
+  intervaloPantalla = setInterval(enviarDatos, CONFIG.INTERVALO_ENVIO);
+}
+
+// ============================================================
+// 3. EMPAQUETADO Y ENVÍO — DATOS 100% BRUTOS
+//    Si el envío BLE falla (reloj fuera de rango, móvil con
+//    Bluetooth apagado, app cerrada...) el paquete NO se
+//    descarta: se guarda en el almacenamiento interno del
+//    reloj (Storage) y se reintenta más adelante.
+// ============================================================
+function enviarDatos() {
+  if (muestrasAcel.length === 0) return;
+
+  let pasos = obtenerPasosHoy();
+
+  let payload = {
+    t:     Math.round(Date.now() / 1000),
+    acel:  muestrasAcel,   // Array de {ax, ay, az, m}
+    giro:  muestrasGiro,   // Array de {gx, gy, gz} (puede ser vacío)
+    hr:    ultimoPulso,
+    conf:  confPulso,
+    steps: pasos
+  };
+
+  // Limpiar acumuladores ya (independientemente de si el envío
+  // tiene éxito o no, el paquete ya está en 'payload')
+  muestrasAcel = [];
+  muestrasGiro = [];
+
+  // Primero: si hay paquetes pendientes de envíos anteriores,
+  // intentar vaciarlos antes de mandar el nuevo (mantiene el
+  // orden cronológico de los datos en el servidor)
+  reenviarPendientes();
+
+  let enviado = false;
+  try {
+    Bluetooth.println(JSON.stringify(payload));
+    enviado = true;
+  } catch(e) {
+    enviado = false;
+  }
+
+  if (!enviado) {
+    guardarPendiente(payload);
+  }
+}
+
+// ============================================================
+// 3b. GUARDAR PAQUETE NO ENVIADO (buffer de contingencia)
+//     Se almacena en la memoria flash interna del reloj para
+//     no perder datos brutos durante una desconexión BLE.
+// ============================================================
+function guardarPendiente(payload) {
+  try {
+    let storage = require("Storage");
+    let pendientes = storage.readJSON(CONFIG.ARCHIVO_PENDIENTES, true) || [];
+    pendientes.push(payload);
+
+    // Límite de seguridad: si se acumulan demasiados paquetes
+    // (por ejemplo, varias horas sin conexión), se descartan los
+    // más antiguos para no agotar la memoria del reloj. Se prioriza
+    // conservar los datos más recientes.
+    if (pendientes.length > CONFIG.MAX_PAQUETES_GUARDADOS) {
+      pendientes = pendientes.slice(-CONFIG.MAX_PAQUETES_GUARDADOS);
+    }
+
+    storage.writeJSON(CONFIG.ARCHIVO_PENDIENTES, pendientes);
+  } catch(e) {
+    // Si incluso el guardado local falla (memoria llena),
+    // el paquete se pierde; no hay más margen de contingencia.
+  }
+}
+
+// ============================================================
+// 3c. REENVIAR PENDIENTES
+//     Se ejecuta en cada ciclo de envío (cada 5s). Si hay
+//     paquetes acumulados de una desconexión anterior y el
+//     Bluetooth ya está disponible, los reenvía en orden
+//     antes de continuar con la recogida en tiempo real.
+// ============================================================
+function reenviarPendientes() {
+  let storage = require("Storage");
+  let pendientes = storage.readJSON(CONFIG.ARCHIVO_PENDIENTES, true) || [];
+  if (pendientes.length === 0) return;
+
+  let restantes = [];
+  for (let i = 0; i < pendientes.length; i++) {
+    try {
+      Bluetooth.println(JSON.stringify(pendientes[i]));
+    } catch(e) {
+      // En cuanto falla un envío, se asume que la conexión
+      // se ha vuelto a cortar: se guardan este y los siguientes
+      // paquetes pendientes para el próximo intento
+      restantes = pendientes.slice(i);
+      break;
+    }
+  }
+
+  storage.writeJSON(CONFIG.ARCHIVO_PENDIENTES, restantes);
+}
+
+// ============================================================
+// 4. PANTALLA DEL RELOJ
+// ============================================================
+function dibujarReloj() {
+  let fecha    = new Date();
+  let horas    = ("0" + fecha.getHours()).substr(-2);
+  let minutos  = ("0" + fecha.getMinutes()).substr(-2);
+  let segundos = ("0" + fecha.getSeconds()).substr(-2);
+
+  if (segundos === "00") ultimaBateria = E.getBattery();
+
+  g.reset().setBgColor(0, 0, 0).clear();
+
+  // Punto verde: recogida activa
+  g.setColor(0, 1, 0).fillCircle(15, 15, 5);
+
+  // Batería
+  g.setColor(1, 1, 1).setFont("Vector", 15).setFontAlign(1, -1);
+  g.drawString(ultimaBateria + "%", g.getWidth() - 10, 10);
+
+  // Indicador de paquetes pendientes de envío (si los hay)
+  // Aparece como un triángulo naranja junto al punto de batería
+  let nPendientes = 0;
+  try {
+    nPendientes = (require("Storage").readJSON(CONFIG.ARCHIVO_PENDIENTES, true) || []).length;
+  } catch(e) {}
+  if (nPendientes > 0) {
+    g.setColor(1, 0.6, 0).setFont("Vector", 13).setFontAlign(1, -1);
+    g.drawString("⚠ " + nPendientes, g.getWidth() - 10, 28);
+  }
+
+  // Hora
+  g.setColor(1, 1, 1).setFont("Vector", 40).setFontAlign(0, 0);
+  g.drawString(horas + ":" + minutos + ":" + segundos, g.getWidth()/2, g.getHeight()/2 - 10);
+
+  // Pulso
+  g.setFont("Vector", 15).setFontAlign(0, 1);
+  g.setColor(1, 0.3, 0.3);
+  g.drawString("♥ " + (ultimoPulso > 0 ? ultimoPulso + " bpm" : "--"), g.getWidth()/2, g.getHeight() - 25);
+
+  // Pasos
+  let pasos = obtenerPasosHoy();
+  g.setColor(0.3, 1, 0.5);
+  g.drawString("⊕ " + pasos + " pasos", g.getWidth()/2, g.getHeight() - 8);
+}
+
+// ============================================================
+// 5. PANTALLAS SECUNDARIAS
+// ============================================================
+function pantallaPasos() {
+  detenerTodo();
+  g.reset().setBgColor(0, 0, 0).clear();
+  let pasos = obtenerPasosHoy();
+  g.setColor(1, 1, 1).setFont("Vector", 25).setFontAlign(0, 0);
+  g.drawString("PASOS HOY", g.getWidth()/2, 50);
+  g.setFont("Vector", 60).setColor(0, 1, 0);
+  g.drawString(pasos, g.getWidth()/2, 110);
+  g.setColor(1, 1, 1).setFont("Vector", 15);
+  g.drawString("(Toca para salir)", g.getWidth()/2, 155);
+  Bangle.setUI("touch", () => { E.showMenu(menuOpciones); });
+}
+
+function pantallaPulso() {
+  detenerTodo();
+  g.reset().setBgColor(0, 0, 0).clear();
+  g.setColor(1, 1, 1).setFont("Vector", 20).setFontAlign(0, 0);
+  g.drawString("PULSO", g.getWidth()/2, 40);
+  g.setFont("Vector", 60).setColor(1, 0, 0);
+  g.drawString("--", g.getWidth()/2, 95);
+  g.setColor(1, 1, 1).setFont("Vector", 15);
+  g.drawString("(Toca para salir)", g.getWidth()/2, 155);
+  Bangle.setHRMPower(1);
+  Bangle.on('HRM', function(hrm) {
+    if (hrm.confidence > 50) {
+      g.clearRect(0, 65, g.getWidth(), 125);
+      g.setColor(1, 0, 0).setFont("Vector", 60).setFontAlign(0, 0);
+      g.drawString(hrm.bpm, g.getWidth()/2, 95);
+    }
+  });
+  Bangle.setUI("touch", () => { E.showMenu(menuOpciones); });
+}
+
+// ============================================================
+// 6. ARRANQUE
+// ============================================================
+function iniciarReloj() {
+  detenerTodo();
+  Bangle.setLCDPower(1);
+  ultimaBateria = E.getBattery();
+  iniciarRecogida();
+  dibujarReloj();
+  intervaloPantalla = setInterval(dibujarReloj, 1000);
+  Bangle.setUI("touch", () => { E.showMenu(menuOpciones); });
+}
+
+// ============================================================
+// 7. MENÚ
+// ============================================================
+let menuOpciones = {
+  "": { "title": "-- OPCIONES --" },
+  "Ver pasos":       () => { E.showMenu(); pantallaPasos(); },
+  "Medir pulso":     () => { E.showMenu(); pantallaPulso(); },
+  "Volver al reloj": () => { E.showMenu(); iniciarReloj(); }
+};
+
+setWatch(() => {
+  detenerTodo();
+  E.showMenu(menuOpciones);
+}, BTN1, { edge: "falling", repeat: true, debounce: 50 });
+
+iniciarReloj();
